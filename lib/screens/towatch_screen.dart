@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models.dart';
 import '../services/api_client.dart';
@@ -32,6 +33,10 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
   bool _pendingChildFullRefresh = false;
   final Set<String> _pendingChildSeriesIds = {};
 
+  final Set<String> _updatingSeriesIds = {};
+  final Set<String> _removingSeriesIds = {};
+  final Map<String, Timer> _removalTimers = {};
+
   @override
   void initState() {
     super.initState();
@@ -42,20 +47,31 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
 
   @override
   void dispose() {
+    for (final timer in _removalTimers.values) {
+      timer.cancel();
+    }
+    _removalTimers.clear();
     GlobalSync.trigger.removeListener(_onGlobalSync);
     _scrollController.dispose();
     super.dispose();
   }
 
   void _publishToWidget() {
-    WidgetUpdater.publish(_items.take(30).toList());
+    final visibleItems = _items
+        .where(
+          (e) =>
+              !_updatingSeriesIds.contains(e.key.id) &&
+              !_removingSeriesIds.contains(e.key.id),
+        )
+        .take(30)
+        .toList();
+    WidgetUpdater.publish(visibleItems);
   }
 
   void _onGlobalSync() {
     final event = GlobalSync.trigger.value;
     if (event == null) return;
 
-    // Self-originated mutations already publish _items directly via _publishToWidget().
     if (event.source == SyncSource.toWatch) {
       event.widgetRefreshHandled = true;
       return;
@@ -67,9 +83,6 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
     }
 
     if (_isNavigatingToChild) {
-      // Leave widgetRefreshHandled = false so GlobalSync updates the Android
-      // widget immediately while inside the child screen, and apply UI list
-      // updates once the user pops back.
       if (event.isBulkOrSeriesChange ||
           event.seriesId == null ||
           !_items.any((e) => e.key.id == event.seriesId)) {
@@ -80,8 +93,6 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       return;
     }
 
-    // External route pushed on top of HomeScreen (e.g. Android widget deep link)
-    // while Tab 0 is active: reload page 1 immediately and publish to widget.
     event.widgetRefreshHandled = true;
     _refresh();
   }
@@ -122,14 +133,18 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
         } else {
           _failed = false;
           if (nextItems.isNotEmpty) {
-            _items.addAll(nextItems);
+            for (final item in nextItems) {
+              if (!_items.any((e) => e.key.id == item.key.id)) {
+                _items.add(item);
+              }
+            }
             _page += 1;
           }
           if (nextItems.length < _pageSize) _hasMore = false;
         }
       });
       if (requestedPage == 1 && nextItems != null) {
-        WidgetUpdater.publish(nextItems.take(30).toList());
+        _publishToWidget();
       }
     } finally {
       if (mounted && token == _loadSeq) setState(() => _loading = false);
@@ -138,9 +153,15 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
 
   Future<void> _refresh() async {
     _loadSeq++;
+    for (final timer in _removalTimers.values) {
+      timer.cancel();
+    }
+    _removalTimers.clear();
     setState(() {
       _page = 1;
       _items.clear();
+      _updatingSeriesIds.clear();
+      _removingSeriesIds.clear();
       _hasMore = true;
       _loading = false;
       _failed = false;
@@ -148,11 +169,43 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
     await _loadNextPage();
   }
 
+  void _startSmoothRemoval(String seriesId, int token) {
+    setState(() {
+      _updatingSeriesIds.remove(seriesId);
+      _removingSeriesIds.add(seriesId);
+    });
+    _publishToWidget();
+
+    // Fallback cleanup in case the item is scrolled off-screen before its
+    // widget animation callback fires.
+    _removalTimers.remove(seriesId)?.cancel();
+    _removalTimers[seriesId] = Timer(const Duration(milliseconds: 420), () {
+      _finalizeRemoval(seriesId, token);
+    });
+  }
+
+  void _finalizeRemoval(String seriesId, int token) {
+    _removalTimers.remove(seriesId)?.cancel();
+    if (!mounted || token != _loadSeq) return;
+    if (!_removingSeriesIds.contains(seriesId)) return;
+
+    setState(() {
+      _removingSeriesIds.remove(seriesId);
+      _items.removeWhere((e) => e.key.id == seriesId);
+    });
+  }
+
   Future<void> _refreshSeriesEntry(String seriesId) async {
     final index = _items.indexWhere((e) => e.key.id == seriesId);
     if (index == -1) return;
 
+    final token = _loadSeq;
     final series = _items[index].key;
+
+    setState(() {
+      _updatingSeriesIds.add(seriesId);
+    });
+
     final nextEpisode = await ApiClient.instance.getNextUnwatchedEpisode(
       seriesId,
     );
@@ -161,18 +214,23 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       WidgetUpdater.refresh();
       return;
     }
+    if (token != _loadSeq) return;
 
     final currentIndex = _items.indexWhere((e) => e.key.id == seriesId);
-    if (currentIndex == -1) return;
+    if (currentIndex == -1) {
+      setState(() => _updatingSeriesIds.remove(seriesId));
+      return;
+    }
 
-    setState(() {
-      if (nextEpisode != null) {
+    if (nextEpisode != null) {
+      setState(() {
+        _updatingSeriesIds.remove(seriesId);
         _items[currentIndex] = MapEntry(series, nextEpisode);
-      } else {
-        _items.removeAt(currentIndex);
-      }
-    });
-    _publishToWidget();
+      });
+      _publishToWidget();
+    } else {
+      _startSmoothRemoval(seriesId, token);
+    }
   }
 
   Future<void> _openChildRoute(Widget Function() builder) async {
@@ -223,25 +281,33 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       return;
     }
 
+    if (_updatingSeriesIds.contains(series.id) ||
+        _removingSeriesIds.contains(series.id)) {
+      return;
+    }
+
     final index = _items.indexWhere((entry) => entry.value.id == episode.id);
     if (index == -1) return;
 
-    final removed = _items[index];
-    setState(() => _items.removeAt(index));
-    // Push optimistic removal immediately so swiping home right away shows updated data.
+    final token = _loadSeq;
+
+    // Keep the card in-place with a loading overlay instead of removing it immediately.
+    setState(() {
+      _updatingSeriesIds.add(series.id);
+    });
     _publishToWidget();
 
-    final success = await ApiClient.instance.markEpisodeWatched(
-      episode.id,
-      true,
-    );
+    // Pair the API call with a short minimum beat so fast local responses feel smooth.
+    final results = await Future.wait<dynamic>([
+      ApiClient.instance.markEpisodeWatched(episode.id, true),
+      Future<void>.delayed(const Duration(milliseconds: 200)),
+    ]);
+    final bool success = results[0] as bool;
 
     if (!success) {
-      if (mounted) {
+      if (mounted && token == _loadSeq) {
         setState(() {
-          if (!_items.any((e) => e.value.id == removed.value.id)) {
-            _items.insert(index.clamp(0, _items.length), removed);
-          }
+          _updatingSeriesIds.remove(series.id);
         });
         _publishToWidget();
         ScaffoldMessenger.of(
@@ -260,19 +326,27 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
     );
 
     final next = await ApiClient.instance.getNextUnwatchedEpisode(series.id);
-    if (next == null) return;
     if (!mounted) {
       WidgetUpdater.refresh();
       return;
     }
-    if (_items.any((e) => e.value.id == next.id)) return;
+    if (token != _loadSeq) return;
 
-    setState(
-      () =>
-          _items.insert(index.clamp(0, _items.length), MapEntry(series, next)),
-    );
-    // Publish again once the series' next unwatched episode is inserted.
-    _publishToWidget();
+    final currentIndex = _items.indexWhere((e) => e.key.id == series.id);
+    if (currentIndex == -1) {
+      setState(() => _updatingSeriesIds.remove(series.id));
+      return;
+    }
+
+    if (next != null) {
+      setState(() {
+        _updatingSeriesIds.remove(series.id);
+        _items[currentIndex] = MapEntry(series, next);
+      });
+      _publishToWidget();
+    } else {
+      _startSmoothRemoval(series.id, token);
+    }
   }
 
   @override
@@ -291,7 +365,10 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       body: RefreshIndicator(
         edgeOffset: 0,
         onRefresh: _refresh,
-        child: _buildBody(),
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 260),
+          child: _buildBody(),
+        ),
       ),
     );
   }
@@ -299,6 +376,7 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
   Widget _buildBody() {
     if (!_loading && _items.isEmpty) {
       return ListView(
+        key: const ValueKey('towatch-empty'),
         physics: const AlwaysScrollableScrollPhysics(),
         children: [
           SizedBox(height: MediaQuery.sizeOf(context).height * 0.25),
@@ -330,6 +408,7 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
     }
 
     return ListView.builder(
+      key: const ValueKey('towatch-list'),
       physics: const AlwaysScrollableScrollPhysics(),
       controller: _scrollController,
       itemCount: _items.length + (_loading ? 1 : 0),
@@ -341,9 +420,15 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
           );
         }
         final entry = _items[idx];
-        return EpisodeCard(
+        final seriesId = entry.key.id;
+        final token = _loadSeq;
+
+        return _ToWatchItemTile(
+          key: ValueKey('towatch-$seriesId'),
           series: entry.key,
           episode: entry.value,
+          isUpdating: _updatingSeriesIds.contains(seriesId),
+          isRemoving: _removingSeriesIds.contains(seriesId),
           onSeriesTap: () =>
               _openChildRoute(() => SeriesInfoScreen(series: entry.key)),
           onEpisodeTap: () => _openChildRoute(
@@ -352,8 +437,284 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
           onMarkWatched: () => _markWatched(entry.value, entry.key),
           onMarkWatchedLongPress: () =>
               _handleMarkWatchedLongPress(entry.value, entry.key),
+          onRemoveAnimationComplete: () => _finalizeRemoval(seriesId, token),
         );
       },
+    );
+  }
+}
+
+class _ToWatchItemTile extends StatefulWidget {
+  final Series series;
+  final Episode episode;
+  final bool isUpdating;
+  final bool isRemoving;
+  final VoidCallback onSeriesTap;
+  final VoidCallback onEpisodeTap;
+  final VoidCallback onMarkWatched;
+  final VoidCallback onMarkWatchedLongPress;
+  final VoidCallback onRemoveAnimationComplete;
+
+  const _ToWatchItemTile({
+    super.key,
+    required this.series,
+    required this.episode,
+    required this.isUpdating,
+    required this.isRemoving,
+    required this.onSeriesTap,
+    required this.onEpisodeTap,
+    required this.onMarkWatched,
+    required this.onMarkWatchedLongPress,
+    required this.onRemoveAnimationComplete,
+  });
+
+  @override
+  State<_ToWatchItemTile> createState() => _ToWatchItemTileState();
+}
+
+class _ToWatchItemTileState extends State<_ToWatchItemTile>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _removeController;
+  late final Animation<double> _fadeAnimation;
+  late final Animation<Offset> _slideAnimation;
+  late final Animation<double> _sizeAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _removeController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 350),
+    );
+
+    _fadeAnimation = Tween<double>(begin: 1.0, end: 0.0).animate(
+      CurvedAnimation(
+        parent: _removeController,
+        curve: const Interval(0.0, 0.65, curve: Curves.easeOut),
+      ),
+    );
+
+    _slideAnimation = Tween<Offset>(
+      begin: Offset.zero,
+      end: const Offset(0.07, 0.0),
+    ).animate(
+      CurvedAnimation(
+        parent: _removeController,
+        curve: const Interval(0.0, 0.75, curve: Curves.easeInCubic),
+      ),
+    );
+
+    _sizeAnimation = Tween<double>(begin: 1.0, end: 0.0).animate(
+      CurvedAnimation(
+        parent: _removeController,
+        curve: const Interval(0.15, 1.0, curve: Curves.easeInOutCubic),
+      ),
+    );
+
+    if (widget.isRemoving) {
+      _runRemoval();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_ToWatchItemTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isRemoving && !oldWidget.isRemoving) {
+      _runRemoval();
+    } else if (!widget.isRemoving && oldWidget.isRemoving) {
+      _removeController.reset();
+    }
+  }
+
+  void _runRemoval() {
+    if (_removeController.isAnimating || _removeController.isCompleted) return;
+    _removeController.forward().then((_) {
+      if (mounted) {
+        widget.onRemoveAnimationComplete();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _removeController.dispose();
+    super.dispose();
+  }
+
+  Widget _buildStatusBadge(ThemeData theme, {required bool isFinished}) {
+    final isDark = theme.brightness == Brightness.dark;
+    const accentGreen = Color(0xFF2EBD59);
+
+    return Container(
+      key: ValueKey(isFinished ? 'finished' : 'updating'),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xEB18181B) : const Color(0xF5FFFFFF),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: accentGreen.withValues(alpha: isDark ? 0.45 : 0.35),
+          width: 1.2,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isFinished)
+            const Icon(
+              Icons.check_circle_rounded,
+              size: 18,
+              color: accentGreen,
+            )
+          else
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  CircularProgressIndicator(
+                    strokeWidth: 2.2,
+                    color: accentGreen.withValues(alpha: 0.9),
+                  ),
+                  const Icon(
+                    Icons.check_rounded,
+                    size: 11,
+                    color: accentGreen,
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(width: 10),
+          Text(
+            isFinished ? 'All caught up' : 'Updating...',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.2,
+              color: theme.colorScheme.onSurface,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isBusy = widget.isUpdating || widget.isRemoving;
+
+    return SizeTransition(
+      sizeFactor: _sizeAnimation,
+      alignment: Alignment.topCenter,
+      child: FadeTransition(
+        opacity: _fadeAnimation,
+        child: SlideTransition(
+          position: _slideAnimation,
+          child: IgnorePointer(
+            ignoring: isBusy,
+            child: Stack(
+              fit: StackFit.passthrough,
+              children: [
+                AnimatedScale(
+                  scale: isBusy ? 0.985 : 1.0,
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedOpacity(
+                    opacity: isBusy ? 0.32 : 1.0,
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedSize(
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 280),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        layoutBuilder: (currentChild, previousChildren) {
+                          return Stack(
+                            fit: StackFit.passthrough,
+                            alignment: Alignment.topCenter,
+                            children: [
+                              ...previousChildren.map(
+                                (child) => IgnorePointer(child: child),
+                              ),
+                              ?currentChild,
+                            ],
+                          );
+                        },
+                        transitionBuilder: (child, animation) {
+                          final isIncoming =
+                              child.key == ValueKey(widget.episode.id);
+                          final slide = Tween<Offset>(
+                            begin: isIncoming
+                                ? const Offset(0.04, 0.0)
+                                : const Offset(-0.04, 0.0),
+                            end: Offset.zero,
+                          ).animate(animation);
+                          return FadeTransition(
+                            opacity: animation,
+                            child: SlideTransition(
+                              position: slide,
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: EpisodeCard(
+                          key: ValueKey(widget.episode.id),
+                          series: widget.series,
+                          episode: widget.episode,
+                          onSeriesTap: widget.onSeriesTap,
+                          onEpisodeTap: widget.onEpisodeTap,
+                          onMarkWatched: widget.onMarkWatched,
+                          onMarkWatchedLongPress: widget.onMarkWatchedLongPress,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Center(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        switchInCurve: Curves.easeOutBack,
+                        switchOutCurve: Curves.easeIn,
+                        transitionBuilder: (child, animation) {
+                          return FadeTransition(
+                            opacity: animation,
+                            child: ScaleTransition(
+                              scale: Tween<double>(
+                                begin: 0.88,
+                                end: 1.0,
+                              ).animate(animation),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: isBusy
+                            ? _buildStatusBadge(
+                                theme,
+                                isFinished: widget.isRemoving,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

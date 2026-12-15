@@ -1,16 +1,16 @@
 import 'package:flutter/material.dart';
 import '../models.dart';
 import '../services/api_client.dart';
+import '../services/global_sync.dart';
 import '../services/settings_service.dart';
 import '../widgets/episode_card.dart';
 import '../widgets/watch_history_modal.dart';
 import 'episode_info_screen.dart';
 import 'series_info_screen.dart';
-import 'home_screen.dart';
 
 class CalendarScreen extends StatefulWidget {
   final bool isActive;
-  
+
   const CalendarScreen({super.key, required this.isActive});
 
   @override
@@ -29,24 +29,28 @@ class _CalendarScreenState extends State<CalendarScreen> {
   bool _failed = false;
   int _futurePage = 1;
   int _pastPage = 1;
+  int _loadSeq = 0;
 
   static const int _pageSize = 30;
   final Key _centerKey = const ValueKey('calendar-center');
 
-  late String _viewType; 
+  late String _viewType;
   DateTime _currentDate = DateTime.now();
 
   bool _isDataStale = false;
+  bool _isNavigatingToChild = false;
+  bool _pendingChildFullRefresh = false;
+  final Set<String> _pendingChildEpisodeIds = {};
 
   @override
   void initState() {
     super.initState();
     GlobalSync.trigger.addListener(_onGlobalSync);
-    
+
     _viewType = SettingsService.instance.calendarViewType;
-    
+
     _scrollController.addListener(_onScroll);
-    
+
     Future.wait([
       _load(past: false),
       _load(past: true),
@@ -65,8 +69,27 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   void _onGlobalSync() {
+    final event = GlobalSync.trigger.value;
+    if (event == null || event.source == SyncSource.calendar) return;
+
     if (!widget.isActive) {
       _isDataStale = true;
+      return;
+    }
+
+    if (_isNavigatingToChild) {
+      if (event.isBulkOrSeriesChange || event.episodeId == null) {
+        _pendingChildFullRefresh = true;
+      } else {
+        _pendingChildEpisodeIds.add(event.episodeId!);
+      }
+      return;
+    }
+
+    if (event.isBulkOrSeriesChange || event.episodeId == null) {
+      _refresh();
+    } else {
+      _refreshEpisodeById(event.episodeId!);
     }
   }
 
@@ -98,6 +121,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   Future<void> _load({required bool past}) async {
     if (past ? _loadingPast : _loadingFuture) return;
+    final token = _loadSeq;
+    final requestedPage = past ? _pastPage : _futurePage;
+
     setState(() {
       if (past) {
         _loadingPast = true;
@@ -106,11 +132,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
       }
     });
     final items = await ApiClient.instance.fetchCalendarEpisodes(
-      page: past ? _pastPage : _futurePage,
+      page: requestedPage,
       pageSize: _pageSize,
       direction: past ? 'past' : 'future',
     );
-    if (!mounted) return;
+    if (!mounted || token != _loadSeq) return;
     setState(() {
       if (items == null) {
         _failed = _futureItems.isEmpty && _pastItems.isEmpty;
@@ -145,7 +171,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   Future<void> _checkNeedMoreData() async {
     DateTime startOfPeriod;
     DateTime endOfPeriod;
-    
+
     if (_viewType == 'month') {
       startOfPeriod = DateTime(_currentDate.year, _currentDate.month, 1);
       endOfPeriod = DateTime(_currentDate.year, _currentDate.month + 1, 0);
@@ -179,6 +205,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   Future<void> _refresh() async {
+    _loadSeq++;
     setState(() {
       _futureItems.clear();
       _pastItems.clear();
@@ -186,41 +213,79 @@ class _CalendarScreenState extends State<CalendarScreen> {
       _pastPage = 1;
       _hasMoreFuture = true;
       _hasMorePast = true;
+      _loadingFuture = false;
+      _loadingPast = false;
       _failed = false;
     });
     await Future.wait([_load(past: false), _load(past: true)]);
-    if (_viewType != 'timeline') {
+    if (mounted && _viewType != 'timeline') {
       _checkNeedMoreData();
     }
   }
 
-  Future<void> _refreshEpisode(Series series, Episode episode, {VoidCallback? onUpdate}) async {
-    final refreshedEpisode = await ApiClient.instance.getEpisode(episode.id);
+  Future<void> _refreshEpisodeById(String episodeId, {VoidCallback? onUpdate}) async {
+    final hasInPast = _pastItems.any((e) => e.value.id == episodeId);
+    final hasInFuture = _futureItems.any((e) => e.value.id == episodeId);
+    if (!hasInPast && !hasInFuture) return;
+
+    final refreshedEpisode = await ApiClient.instance.getEpisode(episodeId);
+    if (!mounted || refreshedEpisode == null) return;
+
+    setState(() {
+      final pastIdx = _pastItems.indexWhere((e) => e.value.id == episodeId);
+      if (pastIdx != -1) {
+        _pastItems[pastIdx] = MapEntry(_pastItems[pastIdx].key, refreshedEpisode);
+      }
+      final futIdx = _futureItems.indexWhere((e) => e.value.id == episodeId);
+      if (futIdx != -1) {
+        _futureItems[futIdx] = MapEntry(_futureItems[futIdx].key, refreshedEpisode);
+      }
+    });
+    onUpdate?.call();
+  }
+
+  Future<void> _openChildRoute(
+    Widget Function() builder, {
+    VoidCallback? onUpdate,
+  }) async {
+    _isNavigatingToChild = true;
+    try {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => builder()),
+      );
+    } finally {
+      _isNavigatingToChild = false;
+    }
+
     if (!mounted) return;
 
-    if (refreshedEpisode != null) {
-      setState(() {
-        int pastIdx = _pastItems.indexWhere((e) => e.value.id == episode.id);
-        if (pastIdx != -1) {
-          _pastItems[pastIdx] = MapEntry(series, refreshedEpisode);
-        }
-        int futIdx = _futureItems.indexWhere((e) => e.value.id == episode.id);
-        if (futIdx != -1) {
-          _futureItems[futIdx] = MapEntry(series, refreshedEpisode);
-        }
-      });
+    if (_pendingChildFullRefresh) {
+      _pendingChildFullRefresh = false;
+      _pendingChildEpisodeIds.clear();
+      await _refresh();
       onUpdate?.call();
+    } else if (_pendingChildEpisodeIds.isNotEmpty) {
+      final ids = _pendingChildEpisodeIds.toList();
+      _pendingChildEpisodeIds.clear();
+      for (final id in ids) {
+        await _refreshEpisodeById(id, onUpdate: onUpdate);
+      }
     }
   }
 
   void _handleMarkWatchedLongPress(Series series, Episode episode, {VoidCallback? onUpdate}) {
     WatchHistoryModal.show(
-      context, 
-      series, 
+      context,
+      series,
       episode,
       onChanged: () {
-        _refreshEpisode(series, episode, onUpdate: onUpdate);
-        GlobalSync.notify();
+        _refreshEpisodeById(episode.id, onUpdate: onUpdate);
+        GlobalSync.notify(
+          source: SyncSource.calendar,
+          seriesId: series.id,
+          episodeId: episode.id,
+        );
       },
     );
   }
@@ -238,7 +303,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       episode.watched = newStatus;
       episode.rewatchCount += newStatus ? 1 : -1;
     });
-    
+
     onUpdate?.call();
 
     final success = await ApiClient.instance.markEpisodeWatched(
@@ -246,21 +311,26 @@ class _CalendarScreenState extends State<CalendarScreen> {
       newStatus,
     );
 
+    if (success) {
+      GlobalSync.notify(
+        source: SyncSource.calendar,
+        seriesId: series.id,
+        episodeId: episodeId,
+      );
+      return;
+    }
+
     if (!mounted) return;
 
-    if (!success) {
-      setState(() {
-        episode.watched = !newStatus;
-        episode.rewatchCount += !newStatus ? 1 : -1;
-      });
-      onUpdate?.call();
+    setState(() {
+      episode.watched = !newStatus;
+      episode.rewatchCount += !newStatus ? 1 : -1;
+    });
+    onUpdate?.call();
 
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
-    } else {
-      GlobalSync.notify();
-    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
   }
 
   void _changeDate(int dir) {
@@ -278,7 +348,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
     if (date == null) return 'TBD';
     final localDate = date.toLocal();
     final targetDate = DateTime(localDate.year, localDate.month, localDate.day);
-    
+
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
@@ -316,7 +386,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   void _showDayEpisodes(DateTime date, DateTime today) {
     final initialEps = _getGroupedItems()[date] ?? [];
     if (initialEps.isEmpty) return;
-    
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -328,7 +398,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
         return StatefulBuilder(
           builder: (BuildContext context, StateSetter setModalState) {
             final freshEpisodes = _getGroupedItems()[date] ?? [];
-            
+
             return DraggableScrollableSheet(
               initialChildSize: 0.6,
               minChildSize: 0.3,
@@ -364,8 +434,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         itemCount: freshEpisodes.length,
                         itemBuilder: (context, index) {
                           return _buildItem(
-                            freshEpisodes[index], 
-                            false, 
+                            freshEpisodes[index],
+                            false,
                             today,
                             onUpdate: () => setModalState(() {}),
                           );
@@ -420,25 +490,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
           episode: episode,
           today: today,
           showAirTime: true,
-          onSeriesTap: () async {
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => SeriesInfoScreen(series: entry.key),
-              ),
-            );
-            _refreshEpisode(entry.key, entry.value, onUpdate: onUpdate);
-          },
-          onEpisodeTap: () async {
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) =>
-                    EpisodeInfoScreen(series: entry.key, episode: entry.value),
-              ),
-            );
-            _refreshEpisode(entry.key, entry.value, onUpdate: onUpdate);
-          },
+          onSeriesTap: () => _openChildRoute(
+            () => SeriesInfoScreen(series: entry.key),
+            onUpdate: onUpdate,
+          ),
+          onEpisodeTap: () => _openChildRoute(
+            () => EpisodeInfoScreen(series: entry.key, episode: entry.value),
+            onUpdate: onUpdate,
+          ),
           onMarkWatched: () => _toggleWatched(entry.key, episode, onUpdate: onUpdate),
           onMarkWatchedLongPress: () => _handleMarkWatchedLongPress(entry.key, episode, onUpdate: onUpdate),
         ),
@@ -464,14 +523,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
               final entry = _pastItems[idx];
               final date = entry.value.airDate?.toLocal();
               bool showChip = false;
-              
+
               if (idx == _pastItems.length - 1) {
                 showChip = true;
               } else {
                 final prevDate = _pastItems[idx + 1].value.airDate?.toLocal();
                 showChip =
                     date?.day != prevDate?.day ||
-                    date?.month != prevDate?.month || 
+                    date?.month != prevDate?.month ||
                     date?.year != prevDate?.year;
               }
               return _buildItem(entry, showChip, today);
@@ -519,7 +578,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   Widget _buildCalendarBox(DateTime cellDate, DateTime today, List<MapEntry<Series, Episode>> dayEps) {
     final theme = Theme.of(context);
     final isToday = cellDate.isAtSameMomentAs(today);
-    
+
     final int maxDisplay = _viewType == 'month' ? 3 : 15;
 
     return InkWell(
@@ -536,8 +595,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
               child: Container(
                 margin: const EdgeInsets.all(4),
                 padding: const EdgeInsets.all(4),
-                decoration: isToday 
-                    ? BoxDecoration(color: theme.colorScheme.primary, shape: BoxShape.circle) 
+                decoration: isToday
+                    ? BoxDecoration(color: theme.colorScheme.primary, shape: BoxShape.circle)
                     : null,
                 child: Text(
                   '${cellDate.day}',
@@ -560,18 +619,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         margin: const EdgeInsets.only(bottom: 2, left: 2, right: 2),
                         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                         decoration: BoxDecoration(
-                          color: isWatched 
-                              ? Colors.green.withValues(alpha: 0.2) 
+                          color: isWatched
+                              ? Colors.green.withValues(alpha: 0.2)
                               : theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
                           border: Border(
                             left: BorderSide(
-                              color: isWatched ? Colors.green : theme.colorScheme.primary, 
-                              width: 2
-                            )
+                              color: isWatched ? Colors.green : theme.colorScheme.primary,
+                              width: 2,
+                            ),
                           ),
                           borderRadius: const BorderRadius.only(
-                            topRight: Radius.circular(2), 
-                            bottomRight: Radius.circular(2)
+                            topRight: Radius.circular(2),
+                            bottomRight: Radius.circular(2),
                           ),
                         ),
                         child: Text(
@@ -589,7 +648,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
-                          '+${dayEps.length - maxDisplay} more', 
+                          '+${dayEps.length - maxDisplay} more',
                           style: const TextStyle(fontSize: 8, color: Colors.grey),
                           textAlign: TextAlign.center,
                         ),
@@ -606,13 +665,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   Widget _buildMonthView(DateTime today, Map<DateTime, List<MapEntry<Series, Episode>>> groupedItems) {
     int daysInMonth = DateTime(_currentDate.year, _currentDate.month + 1, 0).day;
-    int firstWeekday = DateTime(_currentDate.year, _currentDate.month, 1).weekday; 
+    int firstWeekday = DateTime(_currentDate.year, _currentDate.month, 1).weekday;
     int totalCells = daysInMonth + firstWeekday - 1;
 
     return Column(
       children: [
         _buildCalendarHeader(
-          title: '${DateConstants.monthsFull[_currentDate.month]} ${_currentDate.year}'
+          title: '${DateConstants.monthsFull[_currentDate.month]} ${_currentDate.year}',
         ),
         _buildWeekdaysRow(),
         Expanded(
@@ -621,11 +680,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
             itemCount: totalCells,
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 7,
-              childAspectRatio: 0.55, 
+              childAspectRatio: 0.55,
             ),
             itemBuilder: (context, index) {
               if (index < firstWeekday - 1) return const SizedBox();
-              
+
               int day = index - firstWeekday + 2;
               DateTime cellDate = DateTime(_currentDate.year, _currentDate.month, day);
               List<MapEntry<Series, Episode>> dayEps = groupedItems[cellDate] ?? [];
@@ -643,14 +702,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
     DateTime monday = DateTime(_currentDate.year, _currentDate.month, _currentDate.day - diff);
     DateTime sunday = monday.add(const Duration(days: 6));
 
-    String monthStr = monday.month == sunday.month 
-        ? DateConstants.monthsShort[monday.month] 
+    String monthStr = monday.month == sunday.month
+        ? DateConstants.monthsShort[monday.month]
         : '${DateConstants.monthsShort[monday.month]} - ${DateConstants.monthsShort[sunday.month]}';
 
     return Column(
       children: [
         _buildCalendarHeader(
-          title: '${monday.day} - ${sunday.day} $monthStr ${monday.year}'
+          title: '${monday.day} - ${sunday.day} $monthStr ${monday.year}',
         ),
         _buildWeekdaysRow(),
         Expanded(
@@ -687,14 +746,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
               ),
               if (_loadingFuture || _loadingPast)
-                 const Padding(
-                   padding: EdgeInsets.only(left: 8.0),
-                   child: SizedBox(
-                     width: 12, 
-                     height: 12, 
-                     child: CircularProgressIndicator(strokeWidth: 2)
-                   ),
-                 )
+                const Padding(
+                  padding: EdgeInsets.only(left: 8.0),
+                  child: SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                ),
             ],
           ),
           IconButton(
@@ -750,7 +809,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
               setState(() {
                 _viewType = val;
                 if (val != 'timeline') {
-                   _currentDate = DateTime.now();
+                  _currentDate = DateTime.now();
                 }
               });
               SettingsService.instance.updateCalendarViewType(val);
@@ -815,15 +874,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
               builder: (context) {
                 if (_viewType == 'timeline') {
                   return _buildTimelineView(today);
-                } 
-                
+                }
+
                 final groupedItems = _getGroupedItems();
                 if (_viewType == 'month') {
                   return _buildMonthView(today, groupedItems);
                 }
                 return _buildWeekView(today, groupedItems);
               },
-            )
+            ),
     );
   }
 }

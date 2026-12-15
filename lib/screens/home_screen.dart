@@ -4,10 +4,7 @@ import 'calendar_screen.dart';
 import 'search_screen.dart';
 import 'profile_screen.dart';
 
-class GlobalSync {
-  static final ValueNotifier<int> trigger = ValueNotifier(0);
-  static void notify() => trigger.value++;
-}
+export '../services/global_sync.dart';
 
 class HomeScreen extends StatefulWidget {
   final String username;

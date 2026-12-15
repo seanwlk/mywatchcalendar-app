@@ -9,6 +9,11 @@ import 'auth_service.dart';
 import '../models.dart';
 
 const String _taskName = 'widget_refresh_task';
+const String _androidProviderName = 'MyWatchWidgetProvider';
+const String _qualifiedAndroidProviderName =
+    'com.sw.mywatchcalendar.MyWatchWidgetProvider';
+
+int _syncSeq = 0;
 
 @pragma('vm:entry-point')
 Future<void> widgetBackgroundCallback(Uri? uri) async {
@@ -37,7 +42,10 @@ Future<void> _initBackground() async {
   await AuthService.instance.init();
 }
 
-Future<void> _write(List<MapEntry<Series, Episode>> items) async {
+Future<void> _write(
+  List<MapEntry<Series, Episode>> items, {
+  int? token,
+}) async {
   final payload = jsonEncode(
     items
         .map(
@@ -57,17 +65,27 @@ Future<void> _write(List<MapEntry<Series, Episode>> items) async {
   );
 
   final prefs = await SharedPreferences.getInstance();
+  if (token != null && token != _syncSeq) return;
+
   await prefs.setString('widget_towatch', payload);
   await HomeWidget.saveWidgetData<String>('widget_towatch_data', payload);
-  await HomeWidget.updateWidget(name: 'MyWatchWidgetProvider');
+  await HomeWidget.updateWidget(
+    name: _androidProviderName,
+    androidName: _androidProviderName,
+    qualifiedAndroidName: _qualifiedAndroidProviderName,
+  );
 }
 
 Future<bool> _performRefresh() async {
-  final installedWidgets = await HomeWidget.getInstalledWidgets();
-  if (installedWidgets.isEmpty) {
-    // skip if widget is not installed
-    return true;
+  try {
+    final installedWidgets = await HomeWidget.getInstalledWidgets();
+    if (installedWidgets.isEmpty) {
+      return true;
+    }
+  } catch (_) {
+    // Proceed with refresh if the launcher fails the installed widgets query.
   }
+
   try {
     final items = await ApiClient.instance.fetchUnwatchedEpisodes(
       page: 1,
@@ -94,7 +112,11 @@ Future<bool> _performRefresh() async {
     ]);
 
     await HomeWidget.saveWidgetData<String>('widget_towatch_data', errorJson);
-    await HomeWidget.updateWidget(name: 'MyWatchWidgetProvider');
+    await HomeWidget.updateWidget(
+      name: _androidProviderName,
+      androidName: _androidProviderName,
+      qualifiedAndroidName: _qualifiedAndroidProviderName,
+    );
     // false → WorkManager retries this run with backoff
     return false;
   }
@@ -122,13 +144,30 @@ class WidgetUpdater {
     );
   }
 
-  /// Publish already-fetched data — avoids a duplicate network round trip.
+  /// Publish already-fetched data immediately without extra channel gates.
   static Future<void> publish(List<MapEntry<Series, Episode>> items) async {
     if (kIsWeb || !Platform.isAndroid) return;
+    final token = ++_syncSeq;
     try {
-      final installedWidgets = await HomeWidget.getInstalledWidgets();
-      if (installedWidgets.isEmpty) return;
-      await _write(items);
-    } catch (_) {}
+      await _write(items, token: token);
+    } catch (e) {
+      debugPrint('WidgetUpdater.publish error: $e');
+    }
+  }
+
+  /// Fetch the latest unwatched list from the API and publish it to the widget.
+  static Future<void> refresh() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final token = ++_syncSeq;
+    try {
+      final items = await ApiClient.instance.fetchUnwatchedEpisodes(
+        page: 1,
+        pageSize: 30,
+      );
+      if (items == null || token != _syncSeq) return;
+      await _write(items, token: token);
+    } catch (e) {
+      debugPrint('WidgetUpdater.refresh error: $e');
+    }
   }
 }

@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/global_sync.dart';
 import '../widgets/watch_history_modal.dart';
 import 'episode_info_screen.dart';
 
@@ -76,14 +77,14 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
 
   Future<void> _generateAndShareCard() async {
     if (!mounted) return;
-    
+
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Sharing...')),
     );
 
     try {
       await precacheImage(
-        kIsWeb 
+        kIsWeb
             ? NetworkImage(_currentSeries.posterUrl) as ImageProvider
             : CachedNetworkImageProvider(_currentSeries.posterUrl),
         context,
@@ -164,10 +165,17 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
 
   void _handleMarkWatchedLongPress(Episode episode) {
     WatchHistoryModal.show(
-      context, 
-      _currentSeries, 
+      context,
+      _currentSeries,
       episode,
-      onChanged: () => _fetchEnrichedData(),
+      onChanged: () {
+        _fetchEnrichedData();
+        GlobalSync.notify(
+          source: SyncSource.seriesInfo,
+          seriesId: _currentSeries.id,
+          episodeId: episode.id,
+        );
+      },
     );
   }
 
@@ -179,6 +187,7 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
 
     final bool newStatus = !episode.watched;
     final String episodeId = episode.id;
+    final String seriesId = _currentSeries.id;
 
     setState(() {
       episode.watched = newStatus;
@@ -190,18 +199,25 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
       newStatus,
     );
 
+    if (success) {
+      GlobalSync.notify(
+        source: SyncSource.seriesInfo,
+        seriesId: seriesId,
+        episodeId: episodeId,
+      );
+      return;
+    }
+
     if (!mounted) return;
 
-    if (!success) {
-      setState(() {
-        episode.watched = !newStatus;
-        episode.rewatchCount += !newStatus ? 1 : -1;
-      });
+    setState(() {
+      episode.watched = !newStatus;
+      episode.rewatchCount += !newStatus ? 1 : -1;
+    });
 
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
-    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
   }
 
   Future<void> _toggleFollow(Series series) async {
@@ -217,23 +233,30 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
       !currentlyFollowed,
     );
 
+    if (success) {
+      GlobalSync.notify(
+        source: SyncSource.seriesInfo,
+        seriesId: series.id,
+        isBulkOrSeriesChange: true,
+      );
+      return;
+    }
+
     if (!mounted) return;
 
-    if (!success) {
-      setState(() {
-        series.isFollowed = currentlyFollowed;
-        widget.series.isFollowed = currentlyFollowed;
-      });
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Failed to ${currentlyFollowed ? 'unfollow' : 'follow'} series',
-          ),
+    setState(() {
+      series.isFollowed = currentlyFollowed;
+      widget.series.isFollowed = currentlyFollowed;
+    });
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Failed to ${currentlyFollowed ? 'unfollow' : 'follow'} series',
         ),
-      );
-    }
+      ),
+    );
   }
 
   Future<void> _toggleDrop(Series series) async {
@@ -249,17 +272,24 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
       newStatus,
     );
 
+    if (success) {
+      GlobalSync.notify(
+        source: SyncSource.seriesInfo,
+        seriesId: seriesId,
+        isBulkOrSeriesChange: true,
+      );
+      return;
+    }
+
     if (!mounted) return;
 
-    if (!success) {
-      setState(() {
-        series.isDropped = !newStatus;
-      });
+    setState(() {
+      series.isDropped = !newStatus;
+    });
 
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
-    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
   }
 
   Future<void> _bulkRewatchSeason(Season season) async {
@@ -300,6 +330,7 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
 
     const int maxConcurrent = 4;
     bool hasError = false;
+    bool anySuccess = false;
     for (var i = 0; i < season.episodes.length; i += maxConcurrent) {
       final chunk = season.episodes.skip(i).take(maxConcurrent);
       final results = await Future.wait(
@@ -308,6 +339,15 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
         ),
       );
       if (results.any((ok) => !ok)) hasError = true;
+      if (results.any((ok) => ok)) anySuccess = true;
+    }
+
+    if (anySuccess) {
+      GlobalSync.notify(
+        source: SyncSource.seriesInfo,
+        seriesId: _currentSeries.id,
+        isBulkOrSeriesChange: true,
+      );
     }
 
     if (!mounted) return;
@@ -380,6 +420,7 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
 
     const int maxConcurrent = 4;
     bool hasError = false;
+    bool anySuccess = false;
     for (var i = 0; i < episodesToUpdate.length; i += maxConcurrent) {
       final chunk = episodesToUpdate.skip(i).take(maxConcurrent);
       final results = await Future.wait(
@@ -388,6 +429,15 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
         ),
       );
       if (results.any((ok) => !ok)) hasError = true;
+      if (results.any((ok) => ok)) anySuccess = true;
+    }
+
+    if (anySuccess) {
+      GlobalSync.notify(
+        source: SyncSource.seriesInfo,
+        seriesId: _currentSeries.id,
+        isBulkOrSeriesChange: true,
+      );
     }
 
     if (!mounted) return;

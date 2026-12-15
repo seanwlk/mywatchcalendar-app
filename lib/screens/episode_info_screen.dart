@@ -2,6 +2,7 @@ import '../widgets/universal_image.dart';
 import 'package:flutter/material.dart';
 import '../models.dart';
 import '../services/api_client.dart';
+import '../services/global_sync.dart';
 import '../widgets/watch_history_modal.dart';
 
 class EpisodeInfoScreen extends StatefulWidget {
@@ -82,34 +83,56 @@ class _EpisodeInfoScreenState extends State<EpisodeInfoScreen> {
 
   void _handleLongPress() {
     if (_episode == null || _series == null) return;
+    final seriesId = _series!.id;
+    final episodeId = _episode!.id;
     WatchHistoryModal.show(
-      context, 
-      _series!, 
+      context,
+      _series!,
       _episode!,
-      onChanged: () => _fetchEnrichedData(),
+      onChanged: () {
+        _fetchEnrichedData();
+        GlobalSync.notify(
+          source: SyncSource.episodeInfo,
+          seriesId: seriesId,
+          episodeId: episodeId,
+        );
+      },
     );
   }
 
   Future<void> _toggleWatched() async {
     if (_episode == null) return;
-    
+
     if (_isWatched && _rewatchCount > 1) {
       _handleLongPress();
       return;
     }
-    
+
     setState(() => _isLoading = true);
 
+    final newStatus = !_isWatched;
+    final episodeId = _episode!.id;
+    final seriesId = _series?.id ?? widget.seriesId;
+
     final success = await ApiClient.instance.markEpisodeWatched(
-      _episode!.id,
-      !_isWatched,
+      episodeId,
+      newStatus,
     );
 
     if (success) {
-      setState(() {
-        _isWatched = !_isWatched;
-        _rewatchCount += _isWatched ? 1 : -1;
-      });
+      if (mounted) {
+        setState(() {
+          _isWatched = newStatus;
+          _rewatchCount += newStatus ? 1 : -1;
+          _episode!.watched = _isWatched;
+          _episode!.rewatchCount = _rewatchCount;
+        });
+      }
+      GlobalSync.notify(
+        source: SyncSource.episodeInfo,
+        seriesId: seriesId,
+        episodeId: episodeId,
+      );
     } else {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -117,7 +140,10 @@ class _EpisodeInfoScreenState extends State<EpisodeInfoScreen> {
         );
       }
     }
-    setState(() => _isLoading = false);
+
+    if (mounted) {
+      setState(() => _isLoading = false);
+    }
   }
 
   @override
@@ -188,7 +214,7 @@ class _EpisodeInfoScreenState extends State<EpisodeInfoScreen> {
                                           : Icons.visibility_off,
                                     ),
                               label: Text(
-                                _isWatched 
+                                _isWatched
                                     ? (_rewatchCount > 1 ? 'Watched (x$_rewatchCount)' : 'Watched')
                                     : 'Mark Watched',
                               ),

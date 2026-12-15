@@ -1,16 +1,16 @@
 import 'package:flutter/material.dart';
 import '../models.dart';
 import '../services/api_client.dart';
+import '../services/global_sync.dart';
 import '../services/widget_updater.dart';
 import '../widgets/episode_card.dart';
 import '../widgets/watch_history_modal.dart';
 import 'episode_info_screen.dart';
 import 'series_info_screen.dart';
-import 'home_screen.dart';
 
 class ToWatchScreen extends StatefulWidget {
   final bool isActive;
-  
+
   const ToWatchScreen({super.key, required this.isActive});
 
   @override
@@ -28,6 +28,9 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
   static const int _pageSize = 30;
 
   bool _isDataStale = false;
+  bool _isNavigatingToChild = false;
+  bool _pendingChildFullRefresh = false;
+  final Set<String> _pendingChildSeriesIds = {};
 
   @override
   void initState() {
@@ -44,10 +47,43 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
     super.dispose();
   }
 
+  void _publishToWidget() {
+    WidgetUpdater.publish(_items.take(30).toList());
+  }
+
   void _onGlobalSync() {
+    final event = GlobalSync.trigger.value;
+    if (event == null) return;
+
+    // Self-originated mutations already publish _items directly via _publishToWidget().
+    if (event.source == SyncSource.toWatch) {
+      event.widgetRefreshHandled = true;
+      return;
+    }
+
     if (!widget.isActive) {
       _isDataStale = true;
+      return;
     }
+
+    if (_isNavigatingToChild) {
+      // Leave widgetRefreshHandled = false so GlobalSync updates the Android
+      // widget immediately while inside the child screen, and apply UI list
+      // updates once the user pops back.
+      if (event.isBulkOrSeriesChange ||
+          event.seriesId == null ||
+          !_items.any((e) => e.key.id == event.seriesId)) {
+        _pendingChildFullRefresh = true;
+      } else {
+        _pendingChildSeriesIds.add(event.seriesId!);
+      }
+      return;
+    }
+
+    // External route pushed on top of HomeScreen (e.g. Android widget deep link)
+    // while Tab 0 is active: reload page 1 immediately and publish to widget.
+    event.widgetRefreshHandled = true;
+    _refresh();
   }
 
   @override
@@ -107,28 +143,62 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       _items.clear();
       _hasMore = true;
       _loading = false;
+      _failed = false;
     });
     await _loadNextPage();
   }
 
-  Future<void> _refreshLastEpisode(Series series, Episode episode) async {
+  Future<void> _refreshSeriesEntry(String seriesId) async {
+    final index = _items.indexWhere((e) => e.key.id == seriesId);
+    if (index == -1) return;
+
+    final series = _items[index].key;
     final nextEpisode = await ApiClient.instance.getNextUnwatchedEpisode(
-      series.id,
+      seriesId,
     );
 
-    if (!mounted) return;
-    if (nextEpisode?.id == episode.id) return;
+    if (!mounted) {
+      WidgetUpdater.refresh();
+      return;
+    }
 
-    final index = _items.indexWhere((e) => e.value.id == episode.id);
-    if (index == -1) return;
+    final currentIndex = _items.indexWhere((e) => e.key.id == seriesId);
+    if (currentIndex == -1) return;
 
     setState(() {
       if (nextEpisode != null) {
-        _items[index] = MapEntry(series, nextEpisode);
+        _items[currentIndex] = MapEntry(series, nextEpisode);
       } else {
-        _items.removeAt(index);
+        _items.removeAt(currentIndex);
       }
     });
+    _publishToWidget();
+  }
+
+  Future<void> _openChildRoute(Widget Function() builder) async {
+    _isNavigatingToChild = true;
+    try {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => builder()),
+      );
+    } finally {
+      _isNavigatingToChild = false;
+    }
+
+    if (!mounted) return;
+
+    if (_pendingChildFullRefresh) {
+      _pendingChildFullRefresh = false;
+      _pendingChildSeriesIds.clear();
+      await _refresh();
+    } else if (_pendingChildSeriesIds.isNotEmpty) {
+      final ids = _pendingChildSeriesIds.toList();
+      _pendingChildSeriesIds.clear();
+      for (final id in ids) {
+        await _refreshSeriesEntry(id);
+      }
+    }
   }
 
   void _handleMarkWatchedLongPress(Episode episode, Series series) {
@@ -136,9 +206,13 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
       context,
       series,
       episode,
-      onChanged: () {
-        _refreshLastEpisode(series, episode);
-        GlobalSync.notify();
+      onChanged: () async {
+        await _refreshSeriesEntry(series.id);
+        GlobalSync.notify(
+          source: SyncSource.toWatch,
+          seriesId: series.id,
+          episodeId: episode.id,
+        );
       },
     );
   }
@@ -154,34 +228,51 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
 
     final removed = _items[index];
     setState(() => _items.removeAt(index));
+    // Push optimistic removal immediately so swiping home right away shows updated data.
+    _publishToWidget();
 
     final success = await ApiClient.instance.markEpisodeWatched(
       episode.id,
       true,
     );
-    if (!mounted) return;
 
     if (!success) {
-      setState(() {
-        if (!_items.any((e) => e.value.id == removed.value.id)) {
-          _items.insert(index.clamp(0, _items.length), removed);
-        }
-      });
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
+      if (mounted) {
+        setState(() {
+          if (!_items.any((e) => e.value.id == removed.value.id)) {
+            _items.insert(index.clamp(0, _items.length), removed);
+          }
+        });
+        _publishToWidget();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Failed to update status')));
+      } else {
+        WidgetUpdater.refresh();
+      }
       return;
     }
-    
-    GlobalSync.notify();
+
+    GlobalSync.notify(
+      source: SyncSource.toWatch,
+      seriesId: series.id,
+      episodeId: episode.id,
+    );
 
     final next = await ApiClient.instance.getNextUnwatchedEpisode(series.id);
-    if (!mounted || next == null) return;
+    if (next == null) return;
+    if (!mounted) {
+      WidgetUpdater.refresh();
+      return;
+    }
     if (_items.any((e) => e.value.id == next.id)) return;
+
     setState(
       () =>
           _items.insert(index.clamp(0, _items.length), MapEntry(series, next)),
     );
+    // Publish again once the series' next unwatched episode is inserted.
+    _publishToWidget();
   }
 
   @override
@@ -253,29 +344,14 @@ class _ToWatchScreenState extends State<ToWatchScreen> {
         return EpisodeCard(
           series: entry.key,
           episode: entry.value,
-          onSeriesTap: () async {
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => SeriesInfoScreen(series: entry.key),
-              ),
-            );
-
-            _refreshLastEpisode(entry.key, entry.value);
-          },
-          onEpisodeTap: () async {
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) =>
-                    EpisodeInfoScreen(series: entry.key, episode: entry.value),
-              ),
-            );
-
-            _refreshLastEpisode(entry.key, entry.value);
-          },
+          onSeriesTap: () =>
+              _openChildRoute(() => SeriesInfoScreen(series: entry.key)),
+          onEpisodeTap: () => _openChildRoute(
+            () => EpisodeInfoScreen(series: entry.key, episode: entry.value),
+          ),
           onMarkWatched: () => _markWatched(entry.value, entry.key),
-          onMarkWatchedLongPress: () => _handleMarkWatchedLongPress(entry.value, entry.key),
+          onMarkWatchedLongPress: () =>
+              _handleMarkWatchedLongPress(entry.value, entry.key),
         );
       },
     );

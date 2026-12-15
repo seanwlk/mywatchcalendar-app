@@ -28,6 +28,7 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
   late Series _currentSeries;
   bool _isLoading = true;
   bool _isDataAvailable = true;
+  final ScrollController _scrollController = ScrollController();
   final ScreenshotController _screenshotController = ScreenshotController();
 
   @override
@@ -35,6 +36,12 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
     super.initState();
     _currentSeries = widget.series;
     _fetchEnrichedData();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
   }
 
   Future<void> _fetchEnrichedData() async {
@@ -295,7 +302,8 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
   Future<void> _bulkRewatchSeason(Season season) async {
     if (season.episodes.isEmpty) return;
 
-    final String seasonText = season.number == 0 ? 'Specials' : 'Season ${season.number}';
+    final String seasonText =
+        season.number == 0 ? 'Specials' : 'Season ${season.number}';
 
     final bool? confirm = await showDialog<bool>(
       context: context,
@@ -367,8 +375,10 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
     final bool newStatus = !allWatched;
 
     final String statusText = !allWatched ? 'watched' : 'unwatched';
-    final String seasonText = season.number == 0 ? 'Specials' : 'Season ${season.number}';
-    final bool hasRewatches = allWatched && season.episodes.any((e) => e.rewatchCount > 1);
+    final String seasonText =
+        season.number == 0 ? 'Specials' : 'Season ${season.number}';
+    final bool hasRewatches =
+        allWatched && season.episodes.any((e) => e.rewatchCount > 1);
 
     final bool? confirm = await showDialog<bool>(
       context: context,
@@ -450,17 +460,20 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
     _fetchEnrichedData();
   }
 
-  Color _getStatusColor(String status, BuildContext context) {
+  Color _getStatusAccentColor(String status, BuildContext context) {
     final s = status.toLowerCase();
     if (s.contains('return') || s.contains('airing')) {
-      return Colors.green.withValues(alpha: 0.2);
+      return Colors.green;
     } else if (s.contains('ended') || s.contains('cancel')) {
-      return Colors.red.withValues(alpha: 0.2);
+      return Colors.redAccent;
     }
-    return Theme.of(context).colorScheme.surfaceContainerHighest;
+    return Theme.of(context).colorScheme.onSurfaceVariant;
   }
 
-  Future<void> _sendToClipBoard(String? clipText, BuildContext providedContext) async {
+  Future<void> _sendToClipBoard(
+    String? clipText,
+    BuildContext providedContext,
+  ) async {
     if (clipText == null || clipText.isEmpty) {
       if (!providedContext.mounted) return;
       ScaffoldMessenger.of(providedContext).showSnackBar(
@@ -498,78 +511,537 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
     }
   }
 
+  Future<void> _handleMenuSelection(String value) async {
+    if (value == 'copy') {
+      await _sendToClipBoard(_currentSeries.title, context);
+    } else if (value == 'share') {
+      await _generateAndShareCard();
+    } else if (value == 'open_tmdb') {
+      final tmdbId = _currentSeries.externalIds?.tmdb;
+      if (tmdbId != null && tmdbId.toString().isNotEmpty) {
+        await _openUrl('https://www.themoviedb.org/tv/$tmdbId');
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('TMDB ID not available')),
+        );
+      }
+    } else if (value == 'open_imdb') {
+      final imdbId = _currentSeries.externalIds?.imdb;
+      if (imdbId != null && imdbId.toString().isNotEmpty) {
+        await _openUrl('https://www.imdb.com/title/$imdbId/');
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('IMDb ID not available')),
+        );
+      }
+    } else if (value == 'copy_tmdb') {
+      await _sendToClipBoard(
+        _currentSeries.externalIds?.tmdb?.toString(),
+        context,
+      );
+    } else if (value == 'copy_imdb') {
+      await _sendToClipBoard(
+        _currentSeries.externalIds?.imdb?.toString(),
+        context,
+      );
+    } else if (value == 'sync_series') {
+      final tmdbIdStr = _currentSeries.externalIds?.tmdb?.toString();
+      if (tmdbIdStr != null && tmdbIdStr.isNotEmpty) {
+        final tmdbId = int.tryParse(tmdbIdStr);
+        if (tmdbId != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Starting sync...')),
+          );
+          final success = await ApiClient.instance.syncSingleSeries(tmdbId);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  success
+                      ? 'Sync job for $tmdbId added to queue'
+                      : 'Failed to trigger sync',
+                ),
+              ),
+            );
+          }
+        } else if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Invalid TMDB ID')),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('TMDB ID not available')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final topPadding = MediaQuery.paddingOf(context).top;
+
+    final bool showTotalBadge =
+        !_isLoading && _isDataAvailable && _currentSeries.seasons.length > 1;
+    final int totalEpisodes = showTotalBadge
+        ? _currentSeries.seasons.fold<int>(
+            0,
+            (sum, s) => sum + s.episodes.length,
+          )
+        : 0;
+    final int watchedEpisodes = showTotalBadge
+        ? _currentSeries.seasons.fold<int>(
+            0,
+            (sum, s) => sum + s.episodes.where((e) => e.watched).length,
+          )
+        : 0;
+    final bool allSeriesWatched =
+        totalEpisodes > 0 && watchedEpisodes == totalEpisodes;
+    final double seriesProgress =
+        totalEpisodes > 0 ? watchedEpisodes / totalEpisodes : 0.0;
+
     return Scaffold(
       body: Stack(
         children: [
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            height: 300,
-            child: UniversalImage(
-              imageUrl: _currentSeries.posterUrl,
-              fit: BoxFit.cover,
-              memCacheWidth: 1080,
-              errorWidget: (_, _, _) =>
-                  const Center(child: Icon(Icons.broken_image)),
+          AnimatedBuilder(
+            animation: _scrollController,
+            builder: (context, child) {
+              final offset = _scrollController.hasClients
+                  ? _scrollController.offset
+                  : 0.0;
+              final parallaxY =
+                  offset > 0 ? -(offset * 0.35).clamp(0.0, 120.0) : 0.0;
+              final extraScale =
+                  offset < 0 ? 1.0 + (-offset / 300).clamp(0.0, 0.25) : 1.0;
+
+              return Positioned(
+                top: parallaxY,
+                left: 0,
+                right: 0,
+                height: 310,
+                child: Transform.scale(
+                  scale: extraScale,
+                  alignment: Alignment.topCenter,
+                  child: child,
+                ),
+              );
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                UniversalImage(
+                  imageUrl: _currentSeries.posterUrl,
+                  fit: BoxFit.cover,
+                  memCacheWidth: 1080,
+                  errorWidget: (_, _, _) =>
+                      const Center(child: Icon(Icons.broken_image)),
+                ),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.32, 0.68, 1.0],
+                      colors: [
+                        Colors.black.withValues(alpha: 0.48),
+                        Colors.transparent,
+                        Colors.transparent,
+                        theme.scaffoldBackgroundColor,
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
           CustomScrollView(
+            controller: _scrollController,
             slivers: [
-              SliverAppBar(
-                expandedHeight: 200,
-                pinned: true,
-                backgroundColor: Colors.transparent,
-                elevation: 0,
-                leading: const BackButton(color: Colors.white),
-                actions: [
-                  PopupMenuButton<String>(
+              const SliverToBoxAdapter(child: SizedBox(height: 245)),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Card(
+                    elevation: 4,
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        children: [
+                          Text(
+                            _currentSeries.title,
+                            style: theme.textTheme.headlineSmall,
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: FilledButton.icon(
+                                  onPressed: () =>
+                                      _toggleFollow(_currentSeries),
+                                  icon: Icon(
+                                    _currentSeries.isFollowed
+                                        ? Icons.favorite_outline
+                                        : Icons.favorite,
+                                  ),
+                                  label: Text(
+                                    _currentSeries.isFollowed
+                                        ? 'Unfollow'
+                                        : 'Follow',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: () => _toggleDrop(_currentSeries),
+                                  icon: Icon(
+                                    _currentSeries.isDropped
+                                        ? Icons.restart_alt
+                                        : Icons.stop_circle_outlined,
+                                  ),
+                                  label: Text(
+                                    _currentSeries.isDropped
+                                        ? 'Resume watching'
+                                        : 'Stop watching',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: Container(
+                  color: theme.scaffoldBackgroundColor,
+                  padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.calendar_today_outlined,
+                                size: 15,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _formatDate(_currentSeries.releaseDate),
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_currentSeries.status != null &&
+                              _currentSeries.status!.isNotEmpty)
+                            Builder(
+                              builder: (context) {
+                                final statusColor = _getStatusAccentColor(
+                                  _currentSeries.status!,
+                                  context,
+                                );
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: statusColor.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color: statusColor.withValues(
+                                        alpha: 0.35,
+                                      ),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _currentSeries.status!,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: statusColor,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        'About',
+                        style: theme.textTheme.titleLarge,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(_currentSeries.description),
+                      const SizedBox(height: 24),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Text(
+                            'Seasons',
+                            style: theme.textTheme.titleLarge,
+                          ),
+                          if (showTotalBadge && totalEpisodes > 0)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: allSeriesWatched
+                                    ? Colors.green.withValues(alpha: 0.14)
+                                    : theme.colorScheme.surfaceContainerHighest
+                                        .withValues(alpha: 0.6),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: allSeriesWatched
+                                      ? Colors.green.withValues(alpha: 0.35)
+                                      : theme.colorScheme.outlineVariant
+                                          .withValues(alpha: 0.45),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (allSeriesWatched)
+                                    const Icon(
+                                      Icons.check_circle_rounded,
+                                      size: 14,
+                                      color: Colors.green,
+                                    )
+                                  else
+                                    SizedBox(
+                                      width: 13,
+                                      height: 13,
+                                      child: CircularProgressIndicator(
+                                        value: seriesProgress,
+                                        strokeWidth: 2.2,
+                                        backgroundColor: theme
+                                            .colorScheme
+                                            .outlineVariant
+                                            .withValues(alpha: 0.5),
+                                        color: theme.colorScheme.primary,
+                                      ),
+                                    ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    '$watchedEpisodes / $totalEpisodes',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: allSeriesWatched
+                                          ? Colors.green
+                                          : theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_isLoading)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Material(
+                    color: theme.scaffoldBackgroundColor,
+                    child: const Center(child: CircularProgressIndicator()),
+                  ),
+                )
+              else if (!_isDataAvailable)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Material(
+                    color: theme.scaffoldBackgroundColor,
+                    child: const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(16.0),
+                        child: Text(
+                          'No data available for this show. Follow the series and wait for the backend job to sync the episodes.',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverList(
+                  delegate: SliverChildBuilderDelegate((context, idx) {
+                    final season = _currentSeries.seasons[idx];
+
+                    final int seasonTotalEpisodes = season.episodes.length;
+                    final int seasonWatchedEpisodes = season.episodes
+                        .where((e) => e.watched)
+                        .length;
+                    final double progress = seasonTotalEpisodes > 0
+                        ? (seasonWatchedEpisodes / seasonTotalEpisodes)
+                        : 0.0;
+                    final bool allWatched =
+                        seasonTotalEpisodes > 0 &&
+                        seasonWatchedEpisodes == seasonTotalEpisodes;
+
+                    int minSeasonRewatch = 0;
+                    if (allWatched && season.episodes.isNotEmpty) {
+                      minSeasonRewatch = season.episodes
+                          .map((e) => e.rewatchCount)
+                          .reduce((a, b) => a < b ? a : b);
+                    }
+
+                    return ColoredBox(
+                      color: theme.scaffoldBackgroundColor,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: Card(
+                          margin: EdgeInsets.zero,
+                          elevation: 0,
+                          clipBehavior: Clip.antiAlias,
+                          color: theme.colorScheme.surfaceContainerLow,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            side: BorderSide(
+                              color: theme.colorScheme.outlineVariant
+                                  .withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: ExpansionTile(
+                            shape: const Border(),
+                            collapsedShape: const Border(),
+                            tilePadding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 4,
+                            ),
+                            title: Row(
+                              children: [
+                                Text(
+                                  season.number == 0
+                                      ? 'Specials'
+                                      : 'Season ${season.number}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Text(
+                                  '$seasonWatchedEpisodes/$seasonTotalEpisodes',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: () => _toggleSeasonWatched(season),
+                                  onLongPress: () => _bulkRewatchSeason(season),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(8.0),
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
+                                      children: [
+                                        Icon(
+                                          allWatched
+                                              ? Icons.check_circle
+                                              : Icons.check_circle_outline,
+                                          color:
+                                              allWatched ? Colors.green : null,
+                                        ),
+                                        if (allWatched && minSeasonRewatch > 1)
+                                          Positioned(
+                                            top: -6,
+                                            right: -6,
+                                            child: Text(
+                                              'x$minSeasonRewatch',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w900,
+                                                color: theme.colorScheme
+                                                    .onPrimaryContainer,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 6, bottom: 4),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: progress,
+                                  minHeight: 4,
+                                  backgroundColor: theme
+                                      .colorScheme
+                                      .outlineVariant
+                                      .withValues(alpha: 0.35),
+                                  color: allWatched
+                                      ? Colors.green
+                                      : theme.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                            children: season.episodes
+                                .map((e) => _buildEpisodeTile(e))
+                                .toList(),
+                          ),
+                        ),
+                      ),
+                    );
+                  }, childCount: _currentSeries.seasons.length),
+                ),
+              SliverToBoxAdapter(
+                child: ColoredBox(
+                  color: theme.scaffoldBackgroundColor,
+                  child: SizedBox(
+                    height: 24 + MediaQuery.viewPaddingOf(context).bottom,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Positioned(
+            top: topPadding + 8,
+            left: 12,
+            right: 12,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Material(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.white),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ),
+                Material(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: PopupMenuButton<String>(
                     icon: const Icon(Icons.more_vert, color: Colors.white),
-                    onSelected: (value) async {
-                      if (value == 'copy') {
-                        await _sendToClipBoard(_currentSeries.title, context);
-                      } else if (value == 'share') {
-                        await _generateAndShareCard();
-                      } else if (value == 'open_tmdb') {
-                        final tmdbId = _currentSeries.externalIds?.tmdb;
-                        if (tmdbId != null && tmdbId.toString().isNotEmpty) {
-                          await _openUrl('https://www.themoviedb.org/tv/$tmdbId');
-                        } else {
-                          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('TMDB ID not available')));
-                        }
-                      } else if (value == 'open_imdb') {
-                        final imdbId = _currentSeries.externalIds?.imdb;
-                        if (imdbId != null && imdbId.toString().isNotEmpty) {
-                          await _openUrl('https://www.imdb.com/title/$imdbId/');
-                        } else {
-                          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('IMDb ID not available')));
-                        }
-                      } else if (value == 'copy_tmdb') {
-                        await _sendToClipBoard(_currentSeries.externalIds?.tmdb?.toString(), context);
-                      } else if (value == 'copy_imdb') {
-                        await _sendToClipBoard(_currentSeries.externalIds?.imdb?.toString(), context);
-                      } else if (value == 'sync_series') {
-                        final tmdbIdStr = _currentSeries.externalIds?.tmdb?.toString();
-                        if (tmdbIdStr != null && tmdbIdStr.isNotEmpty) {
-                          final tmdbId = int.tryParse(tmdbIdStr);
-                          if (tmdbId != null) {
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Starting sync...')));
-                            final success = await ApiClient.instance.syncSingleSeries(tmdbId);
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text(success ? 'Sync job for $tmdbId added to queue' : 'Failed to trigger sync')),
-                              );
-                            }
-                          } else {
-                            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Invalid TMDB ID')));
-                          }
-                        } else {
-                          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('TMDB ID not available')));
-                        }
-                      }
-                    },
+                    onSelected: _handleMenuSelection,
                     itemBuilder: (context) => [
                       const PopupMenuItem(
                         value: 'share',
@@ -648,236 +1120,9 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
                       ],
                     ],
                   ),
-                ],
-              ),
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Card(
-                    elevation: 4,
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        children: [
-                          Text(
-                            _currentSeries.title,
-                            style: Theme.of(context).textTheme.headlineSmall,
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 16),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: FilledButton.icon(
-                                  onPressed: () =>
-                                      _toggleFollow(_currentSeries),
-                                  icon: Icon(
-                                    _currentSeries.isFollowed
-                                        ? Icons.favorite_outline
-                                        : Icons.favorite,
-                                  ),
-                                  label: Text(
-                                    _currentSeries.isFollowed
-                                        ? 'Unfollow'
-                                        : 'Follow',
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () => _toggleDrop(_currentSeries),
-                                  icon: Icon(
-                                    _currentSeries.isDropped
-                                        ? Icons.restart_alt
-                                        : Icons.stop_circle_outlined,
-                                  ),
-                                  label: Text(
-                                    _currentSeries.isDropped
-                                        ? 'Resume watching'
-                                        : 'Stop watching',
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
                 ),
-              ),
-              SliverToBoxAdapter(
-                child: Container(
-                  color: Theme.of(context).scaffoldBackgroundColor,
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text('Started airing ${_formatDate(_currentSeries.releaseDate)}'),
-                          const SizedBox(width: 12),
-                          if (_currentSeries.status != null &&
-                              _currentSeries.status!.isNotEmpty)
-                            Chip(
-                              label: Text(_currentSeries.status!),
-                              labelStyle: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                              ),
-                              padding: EdgeInsets.zero,
-                              visualDensity: const VisualDensity(
-                                horizontal: 0,
-                                vertical: -4,
-                              ),
-                              side: BorderSide.none,
-                              backgroundColor: _getStatusColor(
-                                _currentSeries.status!,
-                                context,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'About',
-                        style: Theme.of(context).textTheme.titleLarge,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(_currentSeries.description),
-                      const SizedBox(height: 24),
-                      Text(
-                        'Seasons',
-                        style: Theme.of(context).textTheme.titleLarge,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (_isLoading)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Material(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                    child: const Center(child: CircularProgressIndicator()),
-                  ),
-                )
-              else if (!_isDataAvailable)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Material(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                    child: const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(16.0),
-                        child: Text(
-                          'No data available for this show. Follow the series and wait for the backend job to sync the episodes.',
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-              else
-                SliverList(
-                  delegate: SliverChildBuilderDelegate((context, idx) {
-                    final season = _currentSeries.seasons[idx];
-
-                    final int totalEpisodes = season.episodes.length;
-                    final int watchedEpisodes = season.episodes
-                        .where((e) => e.watched)
-                        .length;
-                    final double progress = totalEpisodes > 0
-                        ? (watchedEpisodes / totalEpisodes)
-                        : 0.0;
-                    final bool allWatched =
-                        totalEpisodes > 0 && watchedEpisodes == totalEpisodes;
-
-                    int minSeasonRewatch = 0;
-                    if (allWatched && season.episodes.isNotEmpty) {
-                      minSeasonRewatch = season.episodes
-                          .map((e) => e.rewatchCount)
-                          .reduce((a, b) => a < b ? a : b);
-                    }
-
-                    return Material(
-                      color: Theme.of(context).scaffoldBackgroundColor,
-                      child: ExpansionTile(
-                        title: Row(
-                          children: [
-                            Text(
-                              season.number == 0
-                                  ? 'Specials'
-                                  : 'Season ${season.number}',
-                            ),
-                            const Spacer(),
-                            Text(
-                              '$watchedEpisodes/$totalEpisodes',
-                              style: const TextStyle(
-                                fontSize: 13,
-                                color: Colors.grey,
-                              ),
-                            ),
-                            InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: () => _toggleSeasonWatched(season),
-                              onLongPress: () => _bulkRewatchSeason(season),
-                              child: Padding(
-                                padding: const EdgeInsets.all(8.0),
-                                child: Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    Icon(
-                                      allWatched
-                                          ? Icons.check_circle
-                                          : Icons.check_circle_outline,
-                                      color: allWatched ? Colors.green : null,
-                                    ),
-                                    if (allWatched && minSeasonRewatch > 1)
-                                      Positioned(
-                                        top: -6,
-                                        right: -6,
-                                        child: Text(
-                                          'x$minSeasonRewatch',
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w900,
-                                            color: Theme.of(context).colorScheme.onPrimaryContainer,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        subtitle: Container(
-                          margin: const EdgeInsets.only(top: 8),
-                          height: 4,
-                          child: LinearProgressIndicator(
-                            value: progress,
-                            backgroundColor: Colors.grey.withValues(alpha: 0.2),
-                            color: allWatched ? Colors.green : Colors.yellow,
-                          ),
-                        ),
-                        children: season.episodes
-                            .map((e) => _buildEpisodeTile(e))
-                            .toList(),
-                      ),
-                    );
-                  }, childCount: _currentSeries.seasons.length),
-                ),
-              SliverToBoxAdapter(
-                child: ColoredBox(
-                  color: Theme.of(context).scaffoldBackgroundColor,
-                  child: SizedBox(
-                    height: 20 + MediaQuery.paddingOf(context).bottom,
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ],
       ),

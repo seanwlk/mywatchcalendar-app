@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'auth_service.dart';
 import '../models.dart';
@@ -13,6 +14,7 @@ class ApiClient {
   final http.Client _client = http.Client();
   final Map<String, List<CastMember>> _castCache = {};
   final Map<int, String> _personImdbCache = {};
+  final ValueNotifier<int> movieCollectionVersion = ValueNotifier<int>(0);
 
   Future<UserStats?> fetchUserStats() async {
     try {
@@ -474,12 +476,13 @@ class ApiClient {
   
   Future<WatchHistoryResponse?> fetchWatchHistory({
     required DateTime start, 
-    required DateTime end
+    required DateTime end,
+    String type = 'series',
   }) async {
     try {
       await _ensureAuth();
       final uri = Uri.parse(
-        '${AuthService.instance.apiBaseUrl}/user/history?start=${start.toUtc().toIso8601String()}&end=${end.toUtc().toIso8601String()}',
+        '${AuthService.instance.apiBaseUrl}/user/history?start=${start.toUtc().toIso8601String()}&end=${end.toUtc().toIso8601String()}&type=$type',
       );
       final response = await _client
           .get(uri, headers: _authHeaders())
@@ -509,6 +512,17 @@ class ApiClient {
     return _fetchCast(
       cacheKey: 'episode:$episodeId',
       path: '/episodes/$episodeId/cast',
+      forceRefresh: forceRefresh,
+    );
+  }
+
+  Future<List<CastMember>?> fetchMovieCast(
+    String movieId, {
+    bool forceRefresh = false,
+  }) {
+    return _fetchCast(
+      cacheKey: 'movie:$movieId',
+      path: '/movies/$movieId/cast',
       forceRefresh: forceRefresh,
     );
   }
@@ -569,6 +583,217 @@ class ApiClient {
           _personImdbCache[personId] = imdbId;
           return imdbId;
         }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieCollectionPage?> fetchMovieCollection({
+    int page = 1,
+    int pageSize = 30,
+    String sort = 'watchedAt',
+    String? order,
+    String filter = 'all',
+    String? query,
+    String? genre,
+  }) async {
+    try {
+      await _ensureAuth();
+      final params = <String, String>{
+        'page': '$page',
+        'pageSize': '$pageSize',
+        'sort': sort,
+        'filter': filter,
+      };
+      if (order != null && order.isNotEmpty) params['order'] = order;
+      if (query != null && query.trim().isNotEmpty) {
+        params['q'] = query.trim();
+      }
+      if (genre != null && genre.trim().isNotEmpty) {
+        params['genre'] = genre.trim();
+      }
+
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/collection',
+      ).replace(queryParameters: params);
+
+      final response = await _client
+          .get(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode == 200) {
+        final body = json.decode(response.body);
+        if (body is Map<String, dynamic>) {
+          return MovieCollectionPage.fromJson(body);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<List<Movie>?> searchMovies({
+    required String query,
+    required int page,
+    int pageSize = 20,
+  }) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/search?q=${Uri.encodeQueryComponent(query)}&page=$page&pageSize=$pageSize',
+      );
+      final response = await _client
+          .get(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode == 200) {
+        final body = json.decode(response.body)['items'];
+        if (body is List) {
+          return body.map<Movie>((item) {
+            return Movie.fromJson(item as Map<String, dynamic>);
+          }).toList();
+        }
+        return [];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<Movie?> fetchMovieById(String movieId) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId',
+      );
+      final response = await _client
+          .get(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode == 200) {
+        final body = json.decode(response.body);
+        if (body is Map<String, dynamic>) {
+          return Movie.fromJson(body);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieMutationResult?> addMovieToCollection(String movieId) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId/collection',
+      );
+      final response = await _client
+          .post(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        movieCollectionVersion.value++;
+        return MovieMutationResult.fromJson(
+          json.decode(response.body) as Map<String, dynamic>,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieMutationResult?> removeMovieFromCollection(String movieId) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId/collection',
+      );
+      final response = await _client
+          .delete(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        movieCollectionVersion.value++;
+        return MovieMutationResult.fromJson(
+          json.decode(response.body) as Map<String, dynamic>,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieMutationResult?> markMovieWatched(
+    String movieId, {
+    DateTime? watchedAt,
+    int? rating,
+  }) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId/mark-watched',
+      );
+      final payload = <String, dynamic>{};
+      if (watchedAt != null) {
+        payload['watchedAt'] = watchedAt.toUtc().toIso8601String();
+      }
+      if (rating != null) {
+        payload['rating'] = rating;
+      }
+
+      final response = await _client
+          .post(
+            uri,
+            headers: _authHeaders(),
+            body: payload.isNotEmpty ? jsonEncode(payload) : null,
+          )
+          .timeout(_timeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        movieCollectionVersion.value++;
+        return MovieMutationResult.fromJson(
+          json.decode(response.body) as Map<String, dynamic>,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieMutationResult?> unmarkMovieWatched(
+    String movieId, {
+    String? progressId,
+    bool removeAll = false,
+  }) async {
+    try {
+      await _ensureAuth();
+      final params = <String, String>{};
+      if (progressId != null) params['progressId'] = progressId;
+      if (removeAll) params['all'] = 'true';
+
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId/mark-watched',
+      ).replace(queryParameters: params.isNotEmpty ? params : null);
+
+      final response = await _client
+          .delete(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        movieCollectionVersion.value++;
+        return MovieMutationResult.fromJson(
+          json.decode(response.body) as Map<String, dynamic>,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<MovieMutationResult?> rateMovie(String movieId, int? rating) async {
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/movies/$movieId/rating',
+      );
+      final response = await _client
+          .patch(
+            uri,
+            headers: _authHeaders(),
+            body: jsonEncode({'rating': rating}),
+          )
+          .timeout(_timeout);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        movieCollectionVersion.value++;
+        return MovieMutationResult.fromJson(
+          json.decode(response.body) as Map<String, dynamic>,
+        );
       }
     } catch (_) {}
     return null;

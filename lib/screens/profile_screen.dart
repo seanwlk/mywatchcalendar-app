@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../widgets/universal_image.dart';
+import '../widgets/movie_genre_chart.dart';
 import 'settings_screen.dart';
 import 'series_info_screen.dart';
 import 'followed_series_screen.dart';
@@ -24,11 +25,13 @@ class GraphBarData {
 class ProfileScreen extends StatefulWidget {
   final String username;
   final VoidCallback onLogout;
+  final ValueChanged<String>? onGenreTap;
 
   const ProfileScreen({
     super.key,
     required this.username,
     required this.onLogout,
+    this.onGenreTap,
   });
 
   @override
@@ -48,6 +51,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   late String _graphPeriod; 
   late String _graphMetric; 
   late bool _graphReverse;
+  String _graphType = 'series';
   
   final List<GraphBarData> _graphData = [];
   bool _isGraphLoading = false;
@@ -139,6 +143,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final response = await ApiClient.instance.fetchWatchHistory(
         start: chunkStart, 
         end: end,
+        type: _graphType,
       );
 
       if (response != null) {
@@ -283,6 +288,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _showBarDetails(GraphBarData bar, BuildContext context) {
     if (bar.episodes == 0) return; 
+    final bool isMovies = _graphType == 'movies';
+    final String unitPlural = isMovies ? 'Movies' : 'Episodes';
+    final String unitShort = isMovies ? 'Mov' : 'Ep';
 
     String modalTitle = '';
     
@@ -365,7 +373,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${bar.episodes} Episodes • ${bar.watchTime > 0 ? '${(bar.watchTime / 60).toStringAsFixed(1)}h' : '0h'}',
+                        '${bar.episodes} $unitPlural • ${bar.watchTime > 0 ? '${(bar.watchTime / 60).toStringAsFixed(1)}h' : '0h'}',
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Colors.grey),
                       ),
                     ],
@@ -394,7 +402,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           mainAxisAlignment: MainAxisAlignment.center,
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text('${data['episodes']} Ep', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            Text('${data['episodes']} $unitShort', style: const TextStyle(fontWeight: FontWeight.bold)),
                             Text('${data['runtime']} min', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12)),
                           ],
                         ),
@@ -570,13 +578,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final episodesCount = _stats?.totalEpisodesWatched.toString() ?? '0';
     final timeSpent = _formatWatchTime(_stats?.totalTimeMinutes ?? 0);
 
+    final moviesCount = _stats?.movies.totalMovies.toString() ?? '0';
+    final movieTimeSpent = _formatWatchTime(
+      _stats?.movies.totalTimeMinutes ?? 0,
+    );
+    final avgRating = _stats?.movies.averageRating;
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Your Statistics',
+            'Series Statistics',
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 16),
@@ -608,6 +622,73 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ],
           ),
+          const SizedBox(height: 28),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Movie Statistics',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              ),
+              if (avgRating != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: Colors.amber.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.star_rounded,
+                        size: 15,
+                        color: Colors.amber,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '${avgRating.toStringAsFixed(1)} avg',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              _statCard(
+                label: 'Movies Watched',
+                value: moviesCount,
+                icon: Icons.local_movies_rounded,
+                color: Colors.deepPurpleAccent,
+              ),
+              const SizedBox(width: 12),
+              _statCard(
+                label: 'Time Spent Watching',
+                value: movieTimeSpent,
+                icon: Icons.schedule_rounded,
+                color: Colors.teal,
+              ),
+            ],
+          ),
+          if (_stats != null && _stats!.movies.genres.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            MovieGenreChartCard(
+              genres: _stats!.movies.genres,
+              onGenreTap: widget.onGenreTap,
+            ),
+          ],
         ],
       ),
     );
@@ -690,7 +771,36 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<String>(
+              showSelectedIcon: false,
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                padding: WidgetStateProperty.all(EdgeInsets.zero),
+              ),
+              segments: const [
+                ButtonSegment(
+                  value: 'series',
+                  label: Text('Series', style: TextStyle(fontSize: 12)),
+                ),
+                ButtonSegment(
+                  value: 'movies',
+                  label: Text('Movies', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+              selected: {_graphType},
+              onSelectionChanged: (Set<String> newSelection) {
+                if (newSelection.first == _graphType) return;
+                setState(() {
+                  _graphType = newSelection.first;
+                });
+                _loadGraphData(reset: true);
+              },
+            ),
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
@@ -726,9 +836,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     visualDensity: VisualDensity.compact,
                     padding: WidgetStateProperty.all(EdgeInsets.zero),
                   ),
-                  segments: const [
-                    ButtonSegment(value: 'episodes', label: Text('Eps', style: TextStyle(fontSize: 12))),
-                    ButtonSegment(value: 'watchTime', label: Text('Time', style: TextStyle(fontSize: 12))),
+                  segments: [
+                    ButtonSegment(
+                      value: 'episodes',
+                      label: Text(
+                        _graphType == 'movies' ? 'Movies' : 'Eps',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    const ButtonSegment(value: 'watchTime', label: Text('Time', style: TextStyle(fontSize: 12))),
                   ],
                   selected: {_graphMetric},
                   onSelectionChanged: (Set<String> newSelection) {

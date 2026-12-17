@@ -13,6 +13,7 @@ class SettingsService {
   static const _keyGraphMetric = 'graph_metric';
   static const _keyGraphReverse = 'graph_reverse';
   static const _keyCalendarViewType = 'calendar_view_type'; // New key
+  static const _keyMoviesGridView = 'movies_is_grid_view';
 
   static final SettingsService instance = SettingsService._internal();
 
@@ -27,6 +28,7 @@ class SettingsService {
   String graphMetric = 'episodes';
   bool graphReverse = true;
   String calendarViewType = 'timeline';
+  bool moviesIsGridView = true;
 
   SettingsService._internal();
 
@@ -45,6 +47,7 @@ class SettingsService {
     graphMetric = _prefs?.getString(_keyGraphMetric) ?? 'episodes';
     graphReverse = _prefs?.getBool(_keyGraphReverse) ?? true;
     calendarViewType = _prefs?.getString(_keyCalendarViewType) ?? 'timeline';
+    moviesIsGridView = _prefs?.getBool(_keyMoviesGridView) ?? true;
   }
 
   Future<bool> updateTheme(AppThemeChoice choice) async {
@@ -95,5 +98,10 @@ class SettingsService {
   Future<bool> updateCalendarViewType(String viewType) async {
     calendarViewType = viewType;
     return _prefs?.setString(_keyCalendarViewType, viewType) ?? Future.value(false);
+  }
+
+  Future<bool> updateMoviesGridView(bool isGrid) async {
+    moviesIsGridView = isGrid;
+    return _prefs?.setBool(_keyMoviesGridView, isGrid) ?? Future.value(false);
   }
 }

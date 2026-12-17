@@ -274,6 +274,38 @@ class WatchHistoryResponse {
   }
 }
 
+class CastMember {
+  final int personId;
+  final String name;
+  final String character;
+  final String? profileUrl;
+  final int order;
+  final int? episodeCount;
+  final bool isGuestStar;
+
+  const CastMember({
+    required this.personId,
+    required this.name,
+    required this.character,
+    this.profileUrl,
+    required this.order,
+    this.episodeCount,
+    this.isGuestStar = false,
+  });
+
+  factory CastMember.fromJson(Map<String, dynamic> json) {
+    return CastMember(
+      personId: (json['personId'] as num?)?.toInt() ?? 0,
+      name: json['name']?.toString() ?? 'Unknown',
+      character: json['character']?.toString() ?? '',
+      profileUrl: json['profileUrl']?.toString(),
+      order: (json['order'] as num?)?.toInt() ?? 0,
+      episodeCount: (json['episodeCount'] as num?)?.toInt(),
+      isGuestStar: json['isGuestStar'] == true,
+    );
+  }
+}
+
 class DateConstants {
   static const List<String> monthsShort = [
     '', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',

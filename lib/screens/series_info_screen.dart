@@ -13,6 +13,7 @@ import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/global_sync.dart';
 import '../widgets/watch_history_modal.dart';
+import '../widgets/cast_sliver_section.dart';
 import 'episode_info_screen.dart';
 
 class SeriesInfoScreen extends StatefulWidget {
@@ -30,6 +31,10 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
   bool _isDataAvailable = true;
   final ScrollController _scrollController = ScrollController();
   final ScreenshotController _screenshotController = ScreenshotController();
+  MediaInfoTab _selectedTab = MediaInfoTab.details;
+  List<CastMember>? _cast;
+  bool _isCastLoading = false;
+  bool _castLoadFailed = false;
 
   @override
   void initState() {
@@ -577,6 +582,33 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
     }
   }
 
+  void _onTabChanged(MediaInfoTab tab) {
+    if (_selectedTab == tab) return;
+    setState(() => _selectedTab = tab);
+    if (tab == MediaInfoTab.cast && _cast == null && !_isCastLoading) {
+      _fetchCast();
+    }
+  }
+
+  Future<void> _fetchCast({bool forceRefresh = false}) async {
+    setState(() {
+      _isCastLoading = true;
+      _castLoadFailed = false;
+    });
+
+    final result = await ApiClient.instance.fetchSeriesCast(
+      _currentSeries.id,
+      forceRefresh: forceRefresh,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _cast = result;
+      _isCastLoading = false;
+      _castLoadFailed = result == null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -782,84 +814,99 @@ class _SeriesInfoScreenState extends State<SeriesInfoScreen> {
                         ],
                       ),
                       const SizedBox(height: 16),
-                      Text(
-                        'About',
-                        style: theme.textTheme.titleLarge,
+                      MediaTabToggle(
+                        selectedTab: _selectedTab,
+                        onChanged: _onTabChanged,
                       ),
-                      const SizedBox(height: 8),
-                      Text(_currentSeries.description),
-                      const SizedBox(height: 24),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Text(
-                            'Seasons',
-                            style: theme.textTheme.titleLarge,
-                          ),
-                          if (showTotalBadge && totalEpisodes > 0)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: allSeriesWatched
-                                    ? Colors.green.withValues(alpha: 0.14)
-                                    : theme.colorScheme.surfaceContainerHighest
-                                        .withValues(alpha: 0.6),
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: allSeriesWatched
-                                      ? Colors.green.withValues(alpha: 0.35)
-                                      : theme.colorScheme.outlineVariant
-                                          .withValues(alpha: 0.45),
+                      if (_selectedTab == MediaInfoTab.details) ...[
+                        const SizedBox(height: 16),
+                        Text(
+                          'About',
+                          style: theme.textTheme.titleLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(_currentSeries.description),
+                        const SizedBox(height: 24),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Text(
+                              'Seasons',
+                              style: theme.textTheme.titleLarge,
+                            ),
+                            if (showTotalBadge && totalEpisodes > 0)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
                                 ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (allSeriesWatched)
-                                    const Icon(
-                                      Icons.check_circle_rounded,
-                                      size: 14,
-                                      color: Colors.green,
-                                    )
-                                  else
-                                    SizedBox(
-                                      width: 13,
-                                      height: 13,
-                                      child: CircularProgressIndicator(
-                                        value: seriesProgress,
-                                        strokeWidth: 2.2,
-                                        backgroundColor: theme
-                                            .colorScheme
-                                            .outlineVariant
-                                            .withValues(alpha: 0.5),
-                                        color: theme.colorScheme.primary,
+                                decoration: BoxDecoration(
+                                  color: allSeriesWatched
+                                      ? Colors.green.withValues(alpha: 0.14)
+                                      : theme.colorScheme.surfaceContainerHighest
+                                          .withValues(alpha: 0.6),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color: allSeriesWatched
+                                        ? Colors.green.withValues(alpha: 0.35)
+                                        : theme.colorScheme.outlineVariant
+                                            .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (allSeriesWatched)
+                                      const Icon(
+                                        Icons.check_circle_rounded,
+                                        size: 14,
+                                        color: Colors.green,
+                                      )
+                                    else
+                                      SizedBox(
+                                        width: 13,
+                                        height: 13,
+                                        child: CircularProgressIndicator(
+                                          value: seriesProgress,
+                                          strokeWidth: 2.2,
+                                          backgroundColor: theme
+                                              .colorScheme
+                                              .outlineVariant
+                                              .withValues(alpha: 0.5),
+                                          color: theme.colorScheme.primary,
+                                        ),
+                                      ),
+                                    const SizedBox(width: 7),
+                                    Text(
+                                      '$watchedEpisodes / $totalEpisodes',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: allSeriesWatched
+                                            ? Colors.green
+                                            : theme.colorScheme.onSurfaceVariant,
                                       ),
                                     ),
-                                  const SizedBox(width: 7),
-                                  Text(
-                                    '$watchedEpisodes / $totalEpisodes',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: allSeriesWatched
-                                          ? Colors.green
-                                          : theme.colorScheme.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
-                            ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
               ),
-              if (_isLoading)
+              if (_selectedTab == MediaInfoTab.cast)
+                ...buildCastSlivers(
+                  context: context,
+                  isLoading: _isCastLoading,
+                  hasError: _castLoadFailed,
+                  cast: _cast,
+                  onRetry: () => _fetchCast(forceRefresh: true),
+                )
+              else if (_isLoading)
                 SliverFillRemaining(
                   hasScrollBody: false,
                   child: Material(

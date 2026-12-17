@@ -11,6 +11,8 @@ class ApiClient {
   static const Duration _timeout = Duration(seconds: 10);
 
   final http.Client _client = http.Client();
+  final Map<String, List<CastMember>> _castCache = {};
+  final Map<int, String> _personImdbCache = {};
 
   Future<UserStats?> fetchUserStats() async {
     try {
@@ -484,6 +486,89 @@ class ApiClient {
           .timeout(_timeout);
       if (response.statusCode == 200) {
         return WatchHistoryResponse.fromJson(json.decode(response.body));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<List<CastMember>?> fetchSeriesCast(
+    String seriesId, {
+    bool forceRefresh = false,
+  }) {
+    return _fetchCast(
+      cacheKey: 'series:$seriesId',
+      path: '/series/$seriesId/cast',
+      forceRefresh: forceRefresh,
+    );
+  }
+
+  Future<List<CastMember>?> fetchEpisodeCast(
+    String episodeId, {
+    bool forceRefresh = false,
+  }) {
+    return _fetchCast(
+      cacheKey: 'episode:$episodeId',
+      path: '/episodes/$episodeId/cast',
+      forceRefresh: forceRefresh,
+    );
+  }
+
+  Future<List<CastMember>?> _fetchCast({
+    required String cacheKey,
+    required String path,
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh && _castCache.containsKey(cacheKey)) {
+      return _castCache[cacheKey];
+    }
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse('${AuthService.instance.apiBaseUrl}$path');
+      final response = await _client
+          .get(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode == 200) {
+        final items = json.decode(response.body)['items'];
+        if (items is List) {
+          final parsed = items
+              .map((item) => CastMember.fromJson(item as Map<String, dynamic>))
+              .toList();
+          if (parsed.isNotEmpty) {
+            if (_castCache.length >= 60) {
+              _castCache.remove(_castCache.keys.first);
+            }
+            _castCache[cacheKey] = parsed;
+          }
+          return parsed;
+        }
+        return [];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String?> fetchPersonImdbId(int personId) async {
+    if (personId <= 0) return null;
+    if (_personImdbCache.containsKey(personId)) {
+      return _personImdbCache[personId];
+    }
+    try {
+      await _ensureAuth();
+      final uri = Uri.parse(
+        '${AuthService.instance.apiBaseUrl}/people/$personId/external-ids',
+      );
+      final response = await _client
+          .get(uri, headers: _authHeaders())
+          .timeout(_timeout);
+      if (response.statusCode == 200) {
+        final imdbId = json.decode(response.body)['imdbId']?.toString();
+        if (imdbId != null && imdbId.isNotEmpty) {
+          if (_personImdbCache.length >= 200) {
+            _personImdbCache.remove(_personImdbCache.keys.first);
+          }
+          _personImdbCache[personId] = imdbId;
+          return imdbId;
+        }
       }
     } catch (_) {}
     return null;

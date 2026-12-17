@@ -6,6 +6,7 @@ import '../services/api_client.dart';
 import '../services/global_sync.dart';
 import '../widgets/universal_image.dart';
 import '../widgets/watch_history_modal.dart';
+import '../widgets/cast_sliver_section.dart';
 import 'series_info_screen.dart';
 
 class EpisodeInfoScreen extends StatefulWidget {
@@ -555,11 +556,42 @@ class _EpisodePage extends StatefulWidget {
 
 class _EpisodePageState extends State<_EpisodePage> {
   final ScrollController _scrollController = ScrollController();
+  MediaInfoTab _selectedTab = MediaInfoTab.details;
+  List<CastMember>? _cast;
+  bool _isCastLoading = false;
+  bool _castLoadFailed = false;
 
   @override
   void dispose() {
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onTabChanged(MediaInfoTab tab) {
+    if (_selectedTab == tab) return;
+    setState(() => _selectedTab = tab);
+    if (tab == MediaInfoTab.cast && _cast == null && !_isCastLoading) {
+      _fetchCast();
+    }
+  }
+
+  Future<void> _fetchCast({bool forceRefresh = false}) async {
+    setState(() {
+      _isCastLoading = true;
+      _castLoadFailed = false;
+    });
+
+    final result = await ApiClient.instance.fetchEpisodeCast(
+      widget.episode.id,
+      forceRefresh: forceRefresh,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _cast = result;
+      _isCastLoading = false;
+      _castLoadFailed = result == null;
+    });
   }
 
   String _formatDate(DateTime? date) {
@@ -764,31 +796,57 @@ class _EpisodePageState extends State<_EpisodePage> {
                       ],
                     ),
                     const SizedBox(height: 16),
-                    Text(
-                      'Overview',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
+                    MediaTabToggle(
+                      selectedTab: _selectedTab,
+                      onChanged: _onTabChanged,
+                    ),
+                    if (_selectedTab == MediaInfoTab.details) ...[
+                      const SizedBox(height: 16),
+                      Text(
+                        'Overview',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      overviewText.isNotEmpty
-                          ? overviewText
-                          : 'No overview available for this episode.',
-                      style: theme.textTheme.bodyLarge?.copyWith(
-                        height: 1.5,
-                        color: overviewText.isNotEmpty
-                            ? null
-                            : theme.colorScheme.onSurfaceVariant,
+                      const SizedBox(height: 8),
+                      Text(
+                        overviewText.isNotEmpty
+                            ? overviewText
+                            : 'No overview available for this episode.',
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          height: 1.5,
+                          color: overviewText.isNotEmpty
+                              ? null
+                              : theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                    SizedBox(
-                      height: 40 + MediaQuery.paddingOf(context).bottom,
-                    ),
+                      SizedBox(
+                        height: 40 + MediaQuery.paddingOf(context).bottom,
+                      ),
+                    ],
                   ],
                 ),
               ),
             ),
+            if (_selectedTab == MediaInfoTab.cast) ...[
+              ...buildCastSlivers(
+                context: context,
+                isLoading: _isCastLoading,
+                hasError: _castLoadFailed,
+                cast: _cast,
+                onRetry: () => _fetchCast(forceRefresh: true),
+                splitGuestStars: true,
+                compactHeaders: true,
+              ),
+              SliverToBoxAdapter(
+                child: ColoredBox(
+                  color: theme.scaffoldBackgroundColor,
+                  child: SizedBox(
+                    height: 40 + MediaQuery.viewPaddingOf(context).bottom,
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ],

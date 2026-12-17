@@ -3,7 +3,7 @@ description: "TV Series Watchlist and upcoming calendar"
 
 publish_to: 'none'
 
-version: 1.0.11+12
+version: 1.0.12+13
 
 environment:
   sdk: ^3.12.0
